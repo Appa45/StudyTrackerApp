@@ -1,5 +1,9 @@
-
-import React, {useEffect, useRef, useState} from 'react';
+import React, {
+  useEffect,
+  useRef,
+  useState,
+  useCallback,
+} from 'react';
 
 import {
   StyleSheet,
@@ -30,226 +34,437 @@ const WEBSITE_URL =
 const API_URL =
   'https://study-tracker-be-alpha.vercel.app/api';
 
-type WebSource = {
-  uri: string;
-  method?: 'GET' | 'POST';
-  body?: string;
-  headers?: Record<string, string>;
+const LOGIN_URL = `${WEBSITE_URL}/login`;
+const API_ORIGIN = new URL(API_URL).origin;
+const CONSUME_PATH = '/api/auth/mobile/consume';
+
+function isConsumeUrl(value: string) {
+  try {
+    const url = new URL(value);
+    return url.origin === API_ORIGIN && url.pathname === CONSUME_PATH;
+  } catch { return false; }
+}
+
+type WebSource = {uri: string} | {html: string; baseUrl: string};
+
+type BridgeEvent = {
+  nativeEvent: {
+    data: string;
+    url: string;
+  };
 };
 
 export default function App() {
   const webViewRef =
     useRef<React.ComponentRef<typeof WebView>>(null);
 
-  const [canGoBack, setCanGoBack] = useState(false);
+  const restoringRef = useRef(false);
+  const bridgeBusyRef = useRef(false);
+  const canGoBackRef = useRef(false);
+  const consumingRef = useRef(false);
+  const [consuming, setConsuming] = useState(false);
+  const [webViewKey, setWebViewKey] = useState(0);
 
-  const [initializing, setInitializing] = useState(true);
+  const failConsume = useCallback((message: string) => {
+    consumingRef.current = false;
+    setConsuming(false);
+    setError(message);
+  }, []);
+
+  useEffect(() => {
+    if (!consuming) return;
+    const timer = setTimeout(() => {
+      if (consumingRef.current) {
+        failConsume("Session restoration timed out. Please retry.");
+      }
+    }, 25000);
+    return () => clearTimeout(timer);
+  }, [consuming, failConsume]);
+
+  const [initializing, setInitializing] =
+    useState(true);
 
   const [error, setError] = useState('');
 
-  const [source, setSource] = useState<WebSource>({
-    uri: `${WEBSITE_URL}/login`,
-  });
+  const [bridgeError, setBridgeError] =
+    useState('');
 
-  // Restore saved native authentication session
-  const initializeSession = async () => {
+  const [source, setSource] =
+    useState<WebSource>({
+      uri: LOGIN_URL,
+    });
+
+  // ==========================================
+  // RESTORE SAVED MOBILE SESSION
+  // ==========================================
+
+  const initializeSession = useCallback(async () => {
+    if (restoringRef.current) {
+      return;
+    }
+
+    restoringRef.current = true;
+
     setInitializing(true);
     setError('');
+    setBridgeError('');
+    consumingRef.current = false;
+    setConsuming(false);
+    canGoBackRef.current = false;
+    setWebViewKey(previous => previous + 1);
 
     try {
       const refreshToken = await getSession();
 
-      // First-time user or logged-out user
+      console.log(
+        '[AUTH] Saved session available:',
+        Boolean(refreshToken),
+      );
+
       if (!refreshToken) {
+        console.log('[AUTH] No saved session');
+
         setSource({
-          uri: `${WEBSITE_URL}/login`,
+          uri: LOGIN_URL,
         });
 
         return;
       }
 
-      // Validate and restore the existing session
       const response = await fetch(
         `${API_URL}/auth/mobile/session`,
         {
           method: 'POST',
+
           headers: {
             'Content-Type': 'application/json',
           },
+
           body: JSON.stringify({
             refreshToken,
           }),
         },
       );
 
-      // Session expired or revoked
+      console.log(
+        '[AUTH] Restore API status:',
+        response.status,
+      );
+
       if (response.status === 401) {
         await clearSession();
 
         setSource({
-          uri: `${WEBSITE_URL}/login`,
+          uri: LOGIN_URL,
         });
 
         return;
       }
 
       if (!response.ok) {
-        throw new Error('Unable to restore session.');
+        throw new Error(
+          `Session restoration failed (${response.status})`,
+        );
       }
 
       const result = await response.json();
 
-      const {
-        refreshToken: newRefreshToken,
-        sessionCode,
-      } = result.data;
+      const newRefreshToken =
+        result.data?.refreshToken;
 
-      if (!sessionCode) {
-        throw new Error('Invalid session response.');
+      const sessionCode =
+        result.data?.sessionCode;
+
+      if (
+        typeof newRefreshToken !== 'string' ||
+        !newRefreshToken ||
+        typeof sessionCode !== 'string' ||
+        !sessionCode
+      ) {
+        throw new Error(
+          'Invalid mobile session response.',
+        );
       }
 
       // Save rotated refresh token
-      if (newRefreshToken) {
-        await saveSession(newRefreshToken);
-      }
+      await saveSession(newRefreshToken);
 
-      // Restore the HTTP-only WebView cookie
-      setSource({
-        uri: `${API_URL}/auth/mobile/consume`,
-        method: 'POST',
-        body:
-          'code=' + encodeURIComponent(sessionCode),
-      });
-    } catch (err) {
-      console.log('Session restoration error:', err);
-
-      // Do not delete saved credentials
-      // because of temporary network errors
-      setError(
-        'Unable to connect. Please check your internet connection.',
+      console.log(
+        '[AUTH] Rotated session saved:',
+        Boolean(await getSession()),
       );
+
+      if (!/^[a-f0-9]{64}$/.test(sessionCode)) {
+        throw new Error('Invalid session code.');
+      }
+      consumingRef.current = true;
+      setConsuming(true);
+      setSource({
+        baseUrl: `${WEBSITE_URL}/`,
+        html: `<!doctype html><html><body>
+          <form id="restore" method="POST"
+            action="${API_URL}/auth/mobile/consume"
+            enctype="application/x-www-form-urlencoded">
+            <input type="hidden" name="code" value="${sessionCode}" />
+          </form>
+          <script>document.getElementById('restore').submit();</script>
+        </body></html>`,
+      });
+
+    } catch (err) {
+      console.log(
+        '[AUTH] Session restoration failed',
+      );
+
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to restore your session.',
+      );
+
     } finally {
+      restoringRef.current = false;
       setInitializing(false);
     }
-  };
-
-  // Check saved session whenever the app starts
-  useEffect(() => {
-    void initializeSession();
   }, []);
 
-  // Handle messages from trusted Next.js website
-  const handleMessage = async (
-    event: {
-      nativeEvent: {
-        data: string;
-        url: string;
-      };
-    },
-  ) => {
-    try {
-      const messageUrl = new URL(
-        event.nativeEvent.url,
-      );
+  // ==========================================
+  // INITIAL APPLICATION LOAD
+  // ==========================================
 
-      if (messageUrl.origin !== WEBSITE_URL) {
+  useEffect(() => {
+    void initializeSession();
+  }, [initializeSession]);
+
+  // ==========================================
+  // HANDLE NEXT.JS AUTHENTICATION MESSAGES
+  // ==========================================
+
+  const handleMessage = useCallback(
+    async (event: BridgeEvent) => {
+      if (bridgeBusyRef.current || consumingRef.current) {
         return;
       }
 
-      const message = JSON.parse(
-        event.nativeEvent.data,
-      );
+      let message;
 
-      // Website sends a one-time authorization code
-      if (message.type === 'LOGIN_SUCCESS') {
+      try {
+        const messageUrl = new URL(
+          event.nativeEvent.url,
+        );
+
+        if (messageUrl.origin !== WEBSITE_URL) {
+          return;
+        }
+
+        message = JSON.parse(
+          event.nativeEvent.data,
+        );
+
         if (
-          typeof message.code !== 'string' ||
-          !message.code
+          message?.type !== 'LOGIN_SUCCESS' &&
+          message?.type !== 'LOGOUT'
         ) {
           return;
         }
 
-        const response = await fetch(
-          `${API_URL}/auth/mobile/exchange`,
-          {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
+      } catch {
+        return;
+      }
+
+      bridgeBusyRef.current = true;
+      setBridgeError('');
+
+      try {
+
+        // ======================================
+        // LOGIN SUCCESS
+        // ======================================
+
+        if (message.type === 'LOGIN_SUCCESS') {
+          console.log(
+            '[AUTH] LOGIN_SUCCESS received',
+          );
+
+          if (
+            typeof message.code !== 'string' ||
+            !/^[a-f0-9]{64}$/.test(message.code)
+          ) {
+            throw new Error(
+              'Invalid authorization code.',
+            );
+          }
+
+          const response = await fetch(
+            `${API_URL}/auth/mobile/exchange`,
+            {
+              method: 'POST',
+
+              headers: {
+                'Content-Type': 'application/json',
+              },
+
+              body: JSON.stringify({
+                code: message.code,
+              }),
             },
-            body: JSON.stringify({
-              code: message.code,
-            }),
-          },
+          );
+
+          console.log(
+            '[AUTH] Exchange API status:',
+            response.status,
+          );
+
+          if (!response.ok) {
+            throw new Error(
+              `Mobile exchange failed (${response.status})`,
+            );
+          }
+
+          const result = await response.json();
+
+          const refreshToken =
+            result.data?.refreshToken;
+
+          if (
+            typeof refreshToken !== 'string' ||
+            !refreshToken
+          ) {
+            throw new Error(
+              'Refresh token not received.',
+            );
+          }
+
+          await saveSession(refreshToken);
+
+          const savedToken = await getSession();
+
+          if (savedToken !== refreshToken) {
+            throw new Error(
+              'Unable to persist native session.',
+            );
+          }
+
+          console.log(
+            '[AUTH] Native session saved successfully',
+          );
+        }
+
+        // ======================================
+        // LOGOUT
+        // ======================================
+
+        if (message.type === 'LOGOUT') {
+          console.log(
+            '[AUTH] Logout requested',
+          );
+
+          const refreshToken = await getSession();
+
+          if (refreshToken) {
+            const response = await fetch(
+              `${API_URL}/auth/mobile/logout`,
+              {
+                method: 'POST',
+
+                headers: {
+                  'Content-Type': 'application/json',
+                },
+
+                body: JSON.stringify({
+                  refreshToken,
+                }),
+              },
+            );
+
+            if (
+              !response.ok &&
+              response.status !== 401
+            ) {
+              throw new Error(
+                'Unable to revoke mobile session. Please retry logout.',
+              );
+            }
+          }
+
+          await clearSession();
+
+          setSource({
+            uri: LOGIN_URL,
+          });
+
+          console.log(
+            '[AUTH] Native session cleared',
+          );
+        }
+
+      } catch (err) {
+        console.log(
+          '[AUTH] Authentication bridge failed',
         );
 
-        if (!response.ok) {
-          throw new Error(
-            'Unable to save native session.',
-          );
-        }
+        setBridgeError(
+          err instanceof Error
+            ? err.message
+            : 'Unable to update saved session.',
+        );
 
-        const result = await response.json();
-
-        const refreshToken =
-          result.data?.refreshToken;
-
-        if (!refreshToken) {
-          throw new Error(
-            'Refresh token not received.',
-          );
-        }
-
-        await saveSession(refreshToken);
-
-        if (__DEV__) {
-          console.log('Native session saved');
-        }
+      } finally {
+        bridgeBusyRef.current = false;
       }
+    },
+    [],
+  );
 
-      // Website sends this after successful logout
-      if (message.type === 'LOGOUT') {
-        await clearSession();
+  // ==========================================
+  // ANDROID HARDWARE BACK BUTTON
+  // ==========================================
 
-        setSource({
-          uri: `${WEBSITE_URL}/login`,
-        });
-
-        if (__DEV__) {
-          console.log('Native session cleared');
-        }
-      }
-    } catch (err) {
-      console.log('Authentication bridge error:', err);
-      setError('Unable to update your saved session.');
-    }
-  };
-
-  // Android hardware back button
   useEffect(() => {
-    const subscription = BackHandler.addEventListener(
-      'hardwareBackPress',
-      () => {
-        if (canGoBack && webViewRef.current) {
-          webViewRef.current.goBack();
-          return true;
-        }
+    const subscription =
+      BackHandler.addEventListener(
+        'hardwareBackPress',
+        () => {
+          if (
+            !consumingRef.current &&
+            canGoBackRef.current &&
+            webViewRef.current
+          ) {
+            webViewRef.current.goBack();
 
-        return false;
-      },
-    );
+            return true;
+          }
+
+          return false;
+        },
+      );
 
     return () => {
       subscription.remove();
     };
-  }, [canGoBack]);
+  }, []);
+
+  // ==========================================
+  // APPLICATION UI
+  // ==========================================
 
   return (
     <SafeAreaProvider>
-      <SafeAreaView style={styles.container}>
-        <StatusBar barStyle="dark-content" />
+
+      <StatusBar barStyle="dark-content" />
+
+      <SafeAreaView
+        style={styles.container}
+        edges={[
+          'top',
+          'bottom',
+          'left',
+          'right',
+        ]}>
 
         {initializing ? (
           <View style={styles.center}>
+
             <ActivityIndicator
               size="large"
               color="#4F46E5"
@@ -258,9 +473,13 @@ export default function App() {
             <Text style={styles.loadingText}>
               Restoring your session...
             </Text>
+
           </View>
+
         ) : error ? (
+
           <View style={styles.center}>
+
             <Text style={styles.errorText}>
               {error}
             </Text>
@@ -270,67 +489,149 @@ export default function App() {
               onPress={() => {
                 void initializeSession();
               }}>
+
               <Text style={styles.buttonText}>
                 Try Again
               </Text>
+
             </TouchableOpacity>
+
           </View>
+
         ) : (
-          <WebView
-            ref={webViewRef}
-            source={source}
-            style={styles.webview}
 
-            javaScriptEnabled={true}
-            domStorageEnabled={true}
+          <View style={styles.webContainer}>
 
-            sharedCookiesEnabled={true}
-            thirdPartyCookiesEnabled={true}
+            <WebView
+              ref={webViewRef}
+              key={webViewKey}
 
-            cacheEnabled={true}
-            incognito={false}
+              source={source}
+              originWhitelist={['*']}
 
-            allowsFullscreenVideo={true}
-            allowsInlineMediaPlayback={true}
+              style={styles.webview}
 
-            onMessage={handleMessage}
+              javaScriptEnabled={true}
 
-            onNavigationStateChange={navigationState => {
-              setCanGoBack(
-                navigationState.canGoBack,
-              );
-            }}
+              domStorageEnabled={true}
 
-            startInLoadingState={true}
+              sharedCookiesEnabled={true}
 
-            renderLoading={() => (
-              <View style={styles.loader}>
-                <ActivityIndicator
-                  size="large"
-                  color="#4F46E5"
-                />
+              thirdPartyCookiesEnabled={true}
+
+              cacheEnabled={true}
+
+              incognito={false}
+
+              allowsFullscreenVideo={true}
+
+              allowsInlineMediaPlayback={true}
+
+              onMessage={handleMessage}
+
+              startInLoadingState={false}
+
+              onNavigationStateChange={state => {
+                canGoBackRef.current =
+                  state.canGoBack;
+              }}
+
+              onShouldStartLoadWithRequest={request => {
+                try {
+                  const origin = new URL(
+                    request.url,
+                  ).origin;
+
+                  return (
+                    (consumingRef.current && request.url === 'about:blank') ||
+                    origin === WEBSITE_URL ||
+                    origin === new URL(API_URL).origin ||
+                    origin === 'https://accounts.google.com'
+                  );
+                } catch {
+                  return false;
+                }
+              }}
+
+              onLoadEnd={event => {
+                const {url: value} = event.nativeEvent;
+                try {
+                  const url = new URL(value);
+                  console.log('[WEBVIEW] Loaded:', url.origin + url.pathname);
+                  if (!consumingRef.current) return;
+                  if (isConsumeUrl(value)) {
+                    failConsume('Session API did not redirect. Check backend mobile/consume logs.');
+                  } else if (url.origin === WEBSITE_URL &&
+                    (url.pathname === '/login' || url.pathname === '/dashboard' || url.pathname.startsWith('/dashboard/'))) {
+                    consumingRef.current = false;
+                    setConsuming(false);
+                    if (url.pathname === '/login') {
+                      setBridgeError('Session restored but website returned to login. Check authentication cookies.');
+                    }
+                    webViewRef.current?.clearHistory?.();
+                    canGoBackRef.current = false;
+                  }
+                } catch {
+                  // Ignore transient about:blank during form submission.
+                }
+              }}
+
+              onError={event => {
+                console.log('[WEBVIEW] Error code:', event.nativeEvent.code);
+                if (consumingRef.current) {
+                  failConsume('Unable to load restored session. Please retry.');
+                }
+              }}
+
+              onHttpError={event => {
+                const {statusCode, url} = event.nativeEvent;
+                console.log('[WEBVIEW] HTTP status:', statusCode, 'consume:', isConsumeUrl(url));
+                if (consumingRef.current && isConsumeUrl(url)) {
+                  failConsume(`Session consume failed (HTTP ${statusCode}). Please retry.`);
+                }
+              }}
+            />
+
+            {consuming && (
+              <View style={styles.restoreOverlay}>
+                <ActivityIndicator size="large" color="#4F46E5" />
+                <Text style={styles.loadingText}>Restoring your session...</Text>
               </View>
             )}
 
-            onError={event => {
-              console.log(
-                'WebView error:',
-                event.nativeEvent,
-              );
-            }}
+            {bridgeError ? (
+              <View style={styles.errorBanner}>
 
-            onHttpError={event => {
-              console.log(
-                'HTTP error:',
-                event.nativeEvent.statusCode,
-              );
-            }}
-          />
+                <Text style={styles.bannerText}>
+                  {bridgeError}
+                </Text>
+
+                <TouchableOpacity
+                  onPress={() =>
+                    setBridgeError('')
+                  }>
+
+                  <Text style={styles.dismissText}>
+                    Dismiss
+                  </Text>
+
+                </TouchableOpacity>
+
+              </View>
+            ) : null}
+
+          </View>
         )}
+
       </SafeAreaView>
+
     </SafeAreaProvider>
   );
 }
+
+// ==========================================
+// STYLES
+// ==========================================
 
 const styles = StyleSheet.create({
   container: {
@@ -338,8 +639,14 @@ const styles = StyleSheet.create({
     backgroundColor: '#ffffff',
   },
 
+  webContainer: {
+    flex: 1,
+    backgroundColor: '#ffffff',
+  },
+
   webview: {
     flex: 1,
+    backgroundColor: '#ffffff',
   },
 
   center: {
@@ -347,17 +654,6 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     alignItems: 'center',
     padding: 24,
-  },
-
-  loader: {
-    position: 'absolute',
-    top: 0,
-    bottom: 0,
-    left: 0,
-    right: 0,
-    justifyContent: 'center',
-    alignItems: 'center',
-    backgroundColor: '#ffffff',
   },
 
   loadingText: {
@@ -383,5 +679,39 @@ const styles = StyleSheet.create({
   buttonText: {
     color: '#ffffff',
     fontWeight: '600',
+  },
+
+  restoreOverlay: {
+  position: 'absolute',
+  top: 0,
+  bottom: 0,
+  left: 0,
+  right: 0,
+  backgroundColor: '#FFFFFF',
+  alignItems: 'center',
+  justifyContent: 'center',
+  zIndex: 10,
+  padding: 24,
+},
+
+  errorBanner: {
+    position: 'absolute',
+    bottom: 12,
+    left: 12,
+    right: 12,
+    padding: 14,
+    backgroundColor: '#FEE2E2',
+    borderRadius: 8,
+  },
+
+  bannerText: {
+    color: '#991B1B',
+    fontSize: 13,
+  },
+
+  dismissText: {
+    color: '#991B1B',
+    fontWeight: '600',
+    marginTop: 8,
   },
 });
